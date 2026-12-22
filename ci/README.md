@@ -2,6 +2,8 @@
 
 ## Operator workflow
 
+Our work lives on `main`. Use a side branch for bigger changes, merge it into `main` when it is done and delete it. Leave the branches that came from YoYo Games alone.
+
 Edit CLI code, increase **`ci/release-version.txt`**, commit and push. Code changes and the version bump may be in the same commit. You do not need to edit `package.json` / `package-lock.json` merely to change the release version: `release_cli.py stamp` synchronizes their version fields in the build checkout before compilation.
 
 Every pushed commit containing this CI setup is queued for `GM_CLI` in Jenkins. Ordinary commits run tests, compile and lint, and retain no installable package. A version increase also packages and publishes a private immutable GitHub release named `cli/<version>` after validation. The format is `2.3.0-checkbox.2`; values must increase numerically relative to the first parent. Introducing the version file does not publish. A release version can belong to only one source commit.
