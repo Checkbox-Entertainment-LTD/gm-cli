@@ -27,6 +27,8 @@ The game does not select a CLI version. At build start the infrastructure resolv
 CLI: `~/.local/lib/checkbox-gm-cli/<package SHA>/artifact.tgz` and `package/`.
 Node: `~/.local/lib/checkbox-gm-cli/node/<archive SHA>/node-v<version>-<host>/`.
 
+Custom runners: `~/.cache/checkbox-gm-runtimes/<package SHA>.tar.gz` (override with `GM_RUNTIME_PACKAGE_CACHE`). Each worker downloads a runner release once, checks its SHA-256 on every use and keeps the six most recently used packages. Deleting the directory is safe while no build is running.
+
 The launcher installs these automatically. Verified cached files are reused; altered files fail visibly. Each installation is locked and staged before rename. Running builds retain their selected package directory. No scheduled updater runs.
 
 Jenkins binds its existing GitHub App credential for private downloads/publication. GitHub Actions has only `JENKINS_CI_URL` and `JENKINS_BUILD_TOKEN` (a job-specific trigger token), not an administrator API token. `Contents: write` and immutable releases must be enabled for publication. Node prerequisites download over HTTPS and match the checksums recorded in the release.
@@ -45,4 +47,4 @@ Jenkins binds its existing GitHub App credential for private downloads/publicati
 
 Custom-runtime game builds run `native/runtime_identity.py` after release verification. It copies the game sources into the invocation directory and prepends a global `GM_runtime_version` macro to a registered script. The official asset compiler supplies this constant from its own assembly version, so modifying only runner banner defines would not update it. The original project is untouched, stock builds bypass the override, and conflicting project overrides fail. The selected custom libraries are still independently verified; a string alone is not evidence of library consumption.
 
-Local IDE hooks/custom-runtime caching and new platforms are deferred. This CLI package cache is only the infrastructure needed for automatic CLI installation.
+Local IDE hooks and new platforms are deferred.

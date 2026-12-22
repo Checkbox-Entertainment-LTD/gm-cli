@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify immutable custom mobile releases and assemble isolated official runtimes."""
 import argparse
+import contextlib
 import json
 import mmap
 import os
@@ -15,6 +16,9 @@ import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+
+try: import fcntl
+except ImportError: fcntl = None  # Windows: no worker shares a cache there
 
 from release_contract import digest, read_package, inventory, validate_native_package, validate_release
 
@@ -72,6 +76,72 @@ class GitHub:
             shutil.copyfileobj(response, output)
         if destination.stat().st_size != asset['size'] or asset.get('digest') != 'sha256:' + digest(destination):
             raise ValueError('GitHub asset size or SHA-256 differs')
+
+
+CACHED_PACKAGES = 6
+
+
+def cache_root():
+    return Path(os.environ.get('GM_RUNTIME_PACKAGE_CACHE') or Path.home() / '.cache/checkbox-gm-runtimes')
+
+
+@contextlib.contextmanager
+def cached_package(artifact, download):
+    """Yield the locally cached package, calling download(path) only if it is missing or damaged.
+
+    Releases are immutable, so the SHA-256 identifies the package. It is checked on every use.
+    The lock is held while the package is in use, so that pruning cannot remove it.
+    """
+    root = cache_root(); root.mkdir(parents=True, exist_ok=True)
+    package = root / (artifact['sha256'] + '.tar.gz')
+    with (root / (artifact['sha256'] + '.lock')).open('a') as lock:
+        if fcntl: fcntl.flock(lock, fcntl.LOCK_EX)
+        if not package.is_file() or digest(package) != artifact['sha256']:
+            package.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(dir=root, prefix='download-') as scratch:
+                partial = Path(scratch) / 'package'
+                download(partial)
+                if digest(partial) != artifact['sha256']: raise ValueError('Downloaded runtime package differs')
+                partial.rename(package)
+        os.utime(package)
+        prune_cache(root)
+        yield package
+
+
+def prune_cache(root):
+    packages = sorted(root.glob('*.tar.gz'), key=lambda p: p.stat().st_mtime, reverse=True)
+    for package in packages[CACHED_PACKAGES:]:
+        with (root / (package.name[:-len('.tar.gz')] + '.lock')).open('a') as lock:
+            try:
+                if fcntl: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: continue
+            package.unlink(missing_ok=True)
+
+
+def release_asset(remote, artifact):
+    """Find the immutable GitHub asset that matches a verified release artifact."""
+    if remote.get('draft') is not False or remote.get('immutable') is not True:
+        raise ValueError('Custom runtime release is not published and immutable')
+    matches = [a for a in remote['assets'] if a['name'] == artifact['name']]
+    if (len(matches) != 1 or matches[0].get('digest') != 'sha256:' + artifact['sha256']
+            or matches[0]['size'] != artifact['size']):
+        raise ValueError('Immutable release asset differs from manifest')
+    return matches[0]
+
+
+@contextlib.contextmanager
+def locked_package(lock_path, version, artifact):
+    """Use the package next to the lock, or this worker's own cache if only the lock was passed on."""
+    beside = lock_path.parent / artifact['name']
+    if beside.exists():
+        yield beside
+        return
+    def download(path):
+        github = GitHub()
+        remote = github.json('releases/tags/' + urllib.parse.quote('runner/' + version, safe=''))
+        github.download(release_asset(remote, artifact), path)
+    with cached_package(artifact, download) as package:
+        yield package
 
 
 def object_architectures(data, start=0, end=None):
@@ -203,10 +273,10 @@ def resolve(version, platforms, destination):
                         release_id=remote['id'], artifacts={p: release['artifacts'][p] for p in lock['platforms']})
             packages = temporary / 'packages'; packages.mkdir()
             for platform, artifact in lock['artifacts'].items():
-                asset = next(a for a in assets if a['name'] == artifact['name'])
-                if asset.get('digest') != 'sha256:' + artifact['sha256'] or asset['size'] != artifact['size']:
-                    raise ValueError('Immutable release asset differs from manifest')
-                path = temporary / artifact['name']; github.download(asset, path)
+                asset = release_asset(remote, artifact)
+                path = temporary / artifact['name']
+                with cached_package(artifact, lambda destination: github.download(asset, destination)) as package:
+                    shutil.copyfile(package, path)
                 unpack_package(path, packages / platform, version, platform, release, artifact)
         (temporary / 'lock.json').write_text(json.dumps(lock, indent=2) + '\n')
         temporary.rename(destination)
@@ -242,8 +312,9 @@ def assemble(lock_path, version, platform, base_runtime, destination):
         raise ValueError('Official runtime contains the retired signing wrapper; install a fresh official runtime')
     if destination.exists(): raise ValueError('Assembled runtime output already exists')
     with tempfile.TemporaryDirectory(prefix='gm-verify-') as scratch:
-        package, manifest = unpack_package(lock_path.parent / lock['artifacts'][platform]['name'],
-            Path(scratch) / platform, version, platform, release, lock['artifacts'][platform])
+        with locked_package(lock_path, version, lock['artifacts'][platform]) as source_package:
+            package, manifest = unpack_package(source_package,
+                Path(scratch) / platform, version, platform, release, lock['artifacts'][platform])
         expected = manifest['lock'][platform]['stock_libraries']
         if platform == 'android':
             if set(expected) != set(ANDROID_LIBRARIES): raise ValueError('Unexpected replacement destination set')

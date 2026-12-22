@@ -138,3 +138,80 @@ class AssemblyTests(unittest.TestCase):
         wrapper=self.base/'android/runner/gradle/gradlew.real';wrapper.parent.mkdir(parents=True);wrapper.touch()
         with self.assertRaisesRegex(ValueError,'retired signing wrapper'):
             assemble(self.lock,self.version,'android',self.base,self.root/'bad')
+
+
+class PackageCacheTests(AssemblyTests):
+    def setUp(self):
+        super().setUp()
+        self.cache = self.root / 'cache'
+        environment = patch.dict('os.environ', {'GM_RUNTIME_PACKAGE_CACHE': str(self.cache)})
+        environment.start(); self.addCleanup(environment.stop)
+        self.release = json.loads((self.root / 'release.json').read_text())
+        self.downloads = []
+        self.remote = {'id': 1, 'draft': False, 'immutable': True, 'assets': [{'name': 'release.json'}] + [
+            {'name': a['name'], 'size': a['size'], 'digest': 'sha256:' + a['sha256']} for a in self.release['artifacts'].values()]}
+        patcher = patch('mobile_runtime.GitHub'); github = patcher.start(); self.addCleanup(patcher.stop)
+        github.return_value.json.side_effect = lambda path: (self.remote if path.startswith('releases/')
+            else {'object': {'type': 'commit', 'sha': self.release['runner_commit']}})
+        def download(asset, destination):
+            self.downloads.append(asset['name']); destination.write_bytes((self.packages / asset['name']).read_bytes())
+        github.return_value.download.side_effect = download
+        # Keep the packages out of the lock directory, as on a worker that only received the lock.
+        self.packages = self.root / 'github'; self.packages.mkdir()
+        for file in self.root.glob('runner-*.tar.gz'): file.rename(self.packages / file.name)
+        (self.packages / 'release.json').write_bytes((self.root / 'release.json').read_bytes())
+        self.android = self.release['artifacts']['android']
+
+    # Inherited assembly tests need the package beside the lock; they already run in AssemblyTests.
+    test_verified_replacements_are_isolated_and_base_is_unchanged = None
+    test_wrong_base_hash_fails_before_copy = None
+    test_changed_artifact_fails_before_assembly = None
+    test_retired_signing_wrapper_rejected = None
+
+    def runners(self): return [name for name in self.downloads if name != 'release.json']
+
+    def test_second_resolve_reuses_the_verified_package(self):
+        with patch('mobile_runtime.verify_payload'):
+            resolve(self.version, ['android'], self.root / 'one')
+            resolve(self.version, ['android'], self.root / 'two')
+        self.assertEqual(self.runners(), [self.android['name']])
+        self.assertEqual((self.root / 'two' / self.android['name']).read_bytes(), (self.packages / self.android['name']).read_bytes())
+
+    def test_damaged_cache_is_downloaded_again(self):
+        from mobile_runtime import cached_package, digest
+        def download(path): self.downloads.append('runner'); path.write_bytes((self.packages / self.android['name']).read_bytes())
+        with cached_package(self.android, download) as package: package.write_bytes(b'damaged')
+        with cached_package(self.android, download) as package: self.assertEqual(digest(package), self.android['sha256'])
+        self.assertEqual(len(self.downloads), 2)
+
+    def test_failed_or_wrong_download_is_never_cached(self):
+        from mobile_runtime import cached_package
+        def interrupted(path): path.write_bytes(b'half'); raise OSError('connection lost')
+        for download, error in [(interrupted, OSError), (lambda path: path.write_bytes(b'other'), ValueError)]:
+            with self.assertRaises(error):
+                with cached_package(self.android, download): pass
+        self.assertEqual([p.suffix for p in self.cache.iterdir()], ['.lock'])
+
+    def test_worker_assembles_from_the_lock_alone(self):
+        from mobile_runtime import assemble
+        first = assemble(self.lock, self.version, 'android', self.base, self.root / 'first')
+        second = assemble(self.lock, self.version, 'android', self.base, self.root / 'second')
+        self.assertEqual(first['libraries'], second['libraries'])
+        self.assertEqual(self.runners(), [self.android['name']])
+
+    def test_worker_rejects_an_asset_that_differs_from_the_lock(self):
+        from mobile_runtime import assemble
+        self.remote['assets'][1]['digest'] = self.remote['assets'][2]['digest'] = 'sha256:' + '0' * 64
+        with self.assertRaisesRegex(ValueError, 'differs from manifest'):
+            assemble(self.lock, self.version, 'android', self.base, self.root / 'bad')
+        self.assertEqual(self.downloads, [])
+
+    def test_prune_keeps_recent_packages_and_packages_in_use(self):
+        import fcntl, os
+        from mobile_runtime import CACHED_PACKAGES, prune_cache
+        self.cache.mkdir()
+        for i in range(CACHED_PACKAGES + 2):
+            (self.cache / (str(i) + '.tar.gz')).touch(); os.utime(self.cache / (str(i) + '.tar.gz'), (i, i))
+        with (self.cache / '0.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX); prune_cache(self.cache)
+        self.assertEqual({p.name[:-7] for p in self.cache.glob('*.tar.gz')}, {'0'} | {str(i) for i in range(2, CACHED_PACKAGES + 2)})
